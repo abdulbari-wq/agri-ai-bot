@@ -49,10 +49,17 @@
 <body>
 <header>
   <h1>🌾 KisanAI <small>· Agriculture Assistant</small></h1>
-  <select id="model" title="Gemini model">
-    <option value="gemini-flash-latest">Gemini Flash (latest)</option>
-    <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
-    <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option>
+  <select id="model" title="AI model">
+    <optgroup label="Google Gemini">
+      <option value="gemini-flash-latest">Gemini Flash (latest)</option>
+      <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option>
+    </optgroup>
+    <optgroup label="Anthropic Claude">
+      <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
+      <option value="claude-haiku-5-5">Claude Haiku 5.5</option>
+      <option value="claude-opus-5-5">Claude Opus 5.5</option>
+    </optgroup>
   </select>
   <button id="clearBtn" title="New chat">New chat</button>
   <button id="keyBtn" title="Set API key">🔑 Key</button>
@@ -86,9 +93,12 @@
 
 <div id="keyModal">
   <div class="box">
-    <h3>Enter your Gemini API key</h3>
-    <p>Get a free key at aistudio.google.com. The key is saved only in this browser (localStorage) and sent only to Google's Gemini API. It is never stored in this website's code.</p>
+    <h3>Enter your API key</h3>
+    <p>Add a Google Gemini key, an Anthropic Claude key, or both. Keys are saved only in this browser (localStorage) and sent only to that provider's API. They are never stored in this website's code.</p>
+    <label style="font-size:.85rem">Gemini key (from aistudio.google.com)</label>
     <input id="keyInput" type="password" placeholder="AIza...">
+    <label style="font-size:.85rem">Claude key (from console.anthropic.com)</label>
+    <input id="claudeKeyInput" type="password" placeholder="sk-ant-...">
     <div style="display:flex;gap:8px;justify-content:flex-end">
       <button class="btn alt" id="keyCancel">Cancel</button>
       <button class="btn" id="keySave">Save</button>
@@ -112,15 +122,73 @@ const chat = $('chat'), input = $('input'), sendBtn = $('send');
 let history = [];
 let pendingImage = null;
 
-function getKey(){ try { return localStorage.getItem('gemini_key') || ''; } catch(e){ return window._key || ''; } }
-function setKey(k){ try { localStorage.setItem('gemini_key', k); } catch(e){ window._key = k; } }
-try { const m = localStorage.getItem('gemini_model'); if (m) $('model').value = m; } catch(e){}
-$('model').onchange = () => { try { localStorage.setItem('gemini_model', $('model').value); } catch(e){} };
+const mem = {};
+function load(n){ try { return localStorage.getItem(n) || ''; } catch(e){ return mem[n] || ''; } }
+function save(n, v){ try { v ? localStorage.setItem(n, v) : localStorage.removeItem(n); } catch(e){ mem[n] = v; } }
+const provider = () => $('model').value.startsWith('claude') ? 'claude' : 'gemini';
+const keyFor = p => load(p === 'claude' ? 'claude_key' : 'gemini_key');
+const hasAnyKey = () => !!(load('gemini_key') || load('claude_key'));
 
-function openKey(){ $('keyInput').value = getKey(); $('keyModal').style.display = 'flex'; $('keyInput').focus(); }
+{ const m = load('ai_model'); if (m && [...$('model').options].some(o => o.value === m)) $('model').value = m; }
+$('model').onchange = () => save('ai_model', $('model').value);
+
+function openKey(){
+  $('keyInput').value = load('gemini_key');
+  $('claudeKeyInput').value = load('claude_key');
+  $('keyModal').style.display = 'flex';
+  (provider() === 'claude' ? $('claudeKeyInput') : $('keyInput')).focus();
+}
 $('keyBtn').onclick = openKey;
 $('keyCancel').onclick = () => $('keyModal').style.display = 'none';
-$('keySave').onclick = () => { setKey($('keyInput').value.trim()); $('keyModal').style.display = 'none'; };
+$('keySave').onclick = () => {
+  let g = '', c = '';
+  // Put each key in the right slot, even if pasted into the wrong box
+  [$('keyInput').value.trim(), $('claudeKeyInput').value.trim()].forEach(k => {
+    if (!k) return;
+    if (k.startsWith('sk-ant-')) c = k; else g = k;
+  });
+  save('gemini_key', g); save('claude_key', c);
+  // If only one provider has a key, switch to one of its models
+  if (c && !g && provider() !== 'claude') $('model').value = 'claude-sonnet-5-5';
+  if (g && !c && provider() !== 'gemini') $('model').value = 'gemini-flash-latest';
+  save('ai_model', $('model').value);
+  $('keyModal').style.display = 'none';
+};
+
+async function callGemini(key, model){
+  const contents = history.map(m => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [...(m.image ? [{ inline_data: { mime_type: m.image.mime, data: m.image.data } }] : []), { text: m.text }]
+  }));
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ system_instruction: { parts: [{ text: SYSTEM_PROMPT }] }, contents })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || ('HTTP ' + res.status));
+  return (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+}
+
+async function callClaude(key, model){
+  const messages = history.map(m => ({
+    role: m.role,
+    content: [...(m.image ? [{ type: 'image', source: { type: 'base64', media_type: m.image.mime, data: m.image.data } }] : []), { type: 'text', text: m.text }]
+  }));
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true'
+    },
+    body: JSON.stringify({ model, max_tokens: 2048, system: SYSTEM_PROMPT, messages })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || ('HTTP ' + res.status));
+  return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+}
 
 function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function md(t){
@@ -158,20 +226,16 @@ $('removeImg').onclick = () => { pendingImage = null; $('preview').style.display
 async function send(text){
   text = (text ?? input.value).trim();
   if (!text && !pendingImage) return;
-  const key = getKey();
+  const p = provider(), model = $('model').value, key = keyFor(p);
   if (!key) { openKey(); return; }
 
-  const parts = [];
   let userHtml = '';
-  if (pendingImage) {
-    parts.push({ inline_data: { mime_type: pendingImage.mime, data: pendingImage.data } });
-    userHtml += '<img src="' + pendingImage.url + '" alt="crop photo">';
-  }
+  const image = pendingImage ? { mime: pendingImage.mime, data: pendingImage.data } : null;
+  if (pendingImage) userHtml += '<img src="' + pendingImage.url + '" alt="crop photo">';
   if (!text) text = 'Please look at this crop photo and tell me what problem it has and how to treat it.';
-  parts.push({ text });
   userHtml += esc(text);
   addMsg('user', userHtml);
-  history.push({ role: 'user', parts });
+  history.push({ role: 'user', text, image });
 
   input.value = ''; input.style.height = 'auto';
   pendingImage = null; $('preview').style.display = 'none';
@@ -179,16 +243,9 @@ async function send(text){
   const bubble = addMsg('bot', '<span class="typing"><span></span><span></span><span></span></span>');
 
   try {
-    const model = $('model').value;
-    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ system_instruction: { parts: [{ text: SYSTEM_PROMPT }] }, contents: history })
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error?.message || ('HTTP ' + res.status));
-    const reply = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('') || 'Sorry, I could not generate an answer. Please try rephrasing.';
-    history.push({ role: 'model', parts: [{ text: reply }] });
+    const reply = (p === 'claude' ? await callClaude(key, model) : await callGemini(key, model))
+      || 'Sorry, I could not generate an answer. Please try rephrasing.';
+    history.push({ role: 'assistant', text: reply });
     bubble.innerHTML = md(reply);
   } catch (err) {
     history.pop();
@@ -204,7 +261,7 @@ input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) {
 input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = input.scrollHeight + 'px'; });
 document.querySelectorAll('.chip').forEach(c => c.onclick = () => send(c.textContent.replace(/^\S+\s/, '')));
 $('clearBtn').onclick = () => { history = []; location.reload(); };
-if (!getKey()) setTimeout(openKey, 400);
+if (!hasAnyKey()) setTimeout(openKey, 400);
 </script>
 </body>
 </html>
